@@ -60,7 +60,8 @@ CORS(app, origins=[FRONTEND_URL])
 class TaskSchema(BaseModel):
     task_name: str = Field(description="The core action item (e.g., 'Buy Milk').")
     due_date: str = Field(description="The due date in YYYY-MM-DD format. Calculate this based on today's date.")
-    due_time: Optional[str] = Field(description="The time in 24-hour HH:MM format if mentioned (e.g. 17:00).")
+    due_time: Optional[str] = Field(description="The start time in 24-hour HH:MM format if mentioned (e.g. 17:00).")
+    end_time: Optional[str] = Field(description="The end time in 24-hour HH:MM format, only if the user gives an end time or a duration (e.g. 'from 2 to 4pm' -> 16:00, 'for an hour'). Otherwise null.")
     priority: str = Field(description="Priority level: 'High', 'Medium', or 'Low'.")
     category: str = Field(description="A single word tag like 'Work', 'Personal', 'Health'.")
 
@@ -69,7 +70,8 @@ class SmsAction(BaseModel):
     tasks: list[TaskSchema] = Field(description="For 'create': all tasks to add. Empty list for 'complete' and 'update'.")
     task_name_hint: Optional[str] = Field(description="For 'complete' and 'update': the name of the existing task being referenced.")
     new_due_date: Optional[str] = Field(description="For 'update': the new date in YYYY-MM-DD format. Null if date is not changing.")
-    new_due_time: Optional[str] = Field(description="For 'update': the new time in HH:MM 24-hour format. Null if time is not changing.")
+    new_due_time: Optional[str] = Field(description="For 'update': the new start time in HH:MM 24-hour format. Null if time is not changing.")
+    new_end_time: Optional[str] = Field(description="For 'update': the new end time in HH:MM 24-hour format, only if the user gives an end time or duration. Null otherwise.")
 
 def get_user_timezone(user_id: str) -> str:
     if not supabase:
@@ -129,12 +131,17 @@ def parse_sms_action(user_text: str, user_id: str) -> Optional[SmsAction]:
     If UPDATING a task's date or time (action = "update"):
     - Set task_name_hint to the matching task name from the existing tasks list.
     - Set new_due_date if the date is changing (YYYY-MM-DD format), else null.
-    - Set new_due_time if the time is changing (HH:MM 24-hour format), else null.
+    - Set new_due_time if the start time is changing (HH:MM 24-hour format), else null.
+    - Set new_end_time if the user gives a new end time or duration, else null.
     - Leave tasks empty.
 
     General rules:
     - Calculate relative dates like "tomorrow" or "next friday" based on CURRENT DATE.
-    - If no time is specified, leave due_time null.
+    - If no time is specified, leave due_time and end_time null.
+    - due_time is the START time. Only set end_time when the user gives an end time
+      ("2-4pm", "from 9 to 11") or a duration ("for 2 hours" -> due_time + 2h).
+      If only a single time is given, leave end_time null.
+    - end_time must be later than due_time on the same day.
     """
 
     try:
@@ -150,6 +157,23 @@ def parse_sms_action(user_text: str, user_id: str) -> Optional[SmsAction]:
     except Exception as e:
         print(f"Error parsing SMS action: {e}")
         return None
+
+def shift_end_time(old_start: str, old_end: str, new_start: str) -> Optional[str]:
+    """Return a new end time that keeps the old start->end duration, or None if it can't."""
+    try:
+        fmt = "%H:%M"
+        duration = datetime.datetime.strptime(old_end, fmt) - datetime.datetime.strptime(old_start, fmt)
+        new_end = datetime.datetime.strptime(new_start, fmt) + duration
+        if duration.total_seconds() <= 0 or new_end.day != 1:
+            return None  # bad old range or it would run past midnight
+        return new_end.strftime(fmt)
+    except Exception:
+        return None
+
+def format_time_range(start: Optional[str], end: Optional[str]) -> str:
+    if not start:
+        return ""
+    return f" {start}–{end}" if end else f" at {start}"
 
 def find_matching_task(user_id: str, task_name_hint: str):
     if not supabase or not task_name_hint:
@@ -202,6 +226,9 @@ def save_to_supabase(task_data: TaskSchema, user_id: str):
         print("Supabase client not initialized")
         return None
     try:
+        # Only keep an end time that comes after a start time
+        if task_data.end_time and (not task_data.due_time or task_data.end_time <= task_data.due_time):
+            task_data.end_time = None
         data_payload = task_data.model_dump()
         data_payload["user_id"] = user_id
 
@@ -267,6 +294,11 @@ def sms_webhook():
             updates["due_date"] = action.new_due_date
         if action.new_due_time:
             updates["due_time"] = action.new_due_time
+        if action.new_end_time:
+            updates["end_time"] = action.new_end_time
+        elif action.new_due_time and task.get("due_time") and task.get("end_time"):
+            # Start moved without a new end: keep the original duration
+            updates["end_time"] = shift_end_time(task["due_time"], task["end_time"], action.new_due_time)
         if not updates:
             return sms_reply("❌ I didn't catch what to update. Please include a new date or time.")
         supabase.table("tasks").update(updates).eq("id", task["id"]).execute()
@@ -276,15 +308,15 @@ def sms_webhook():
             task_name=task["task_name"],
             due_date=updates.get("due_date", task["due_date"]),
             due_time=updates.get("due_time", task.get("due_time")),
+            end_time=updates.get("end_time", task.get("end_time")),
             priority=task.get("priority", "Medium"),
             category=task.get("category", ""),
         )
         sync_task_to_gcal(updated_task, user_id, task.get("gcal_event_id"))
         new_date = updates.get("due_date", task["due_date"])
-        new_time = updates.get("due_time", task.get("due_time"))
-        reply = f"✅ Updated: {task['task_name']} → {new_date}"
-        if new_time:
-            reply += f" at {new_time}"
+        reply = f"✅ Updated: {task['task_name']} → {new_date}" + format_time_range(
+            updated_task.due_time, updated_task.end_time
+        )
         return sms_reply(reply)
 
     else:  # "create"
@@ -311,14 +343,14 @@ def sms_webhook():
             reply = (
                 f"✅ Task added: {task.task_name}\n"
                 f"📅 Due: {task.due_date}"
-                + (f" at {task.due_time}" if task.due_time else "")
+                + format_time_range(task.due_time, task.end_time)
                 + f"\n🏷️ Category: {task.category}\n"
                 f"⚡ Priority: {task.priority}"
             )
         else:
             lines = [f"✅ {len(saved)} tasks added:"]
             for task in saved:
-                due = task.due_date + (f" at {task.due_time}" if task.due_time else "")
+                due = task.due_date + format_time_range(task.due_time, task.end_time)
                 lines.append(f"• {task.task_name} ({due})")
             reply = "\n".join(lines)
 
@@ -370,7 +402,16 @@ def sync_task_to_gcal(task_data, user_id: str, gcal_event_id: str = None) -> Opt
     if task_data.due_time:
         start_dt = f"{task_data.due_date}T{task_data.due_time}:00"
         start = datetime.datetime.fromisoformat(start_dt)
-        end = (start + datetime.timedelta(hours=0.25)).isoformat()
+        end_time = getattr(task_data, "end_time", None)
+        end_dt = None
+        if end_time:
+            try:
+                end_dt = datetime.datetime.fromisoformat(f"{task_data.due_date}T{end_time}:00")
+            except ValueError:
+                end_dt = None
+        if not end_dt or end_dt <= start:
+            end_dt = start + datetime.timedelta(minutes=15)  # default slot
+        end = end_dt.isoformat()
         start_obj = {"dateTime": start_dt, "timeZone": user_tz}
         end_obj = {"dateTime": end, "timeZone": user_tz}
     else:

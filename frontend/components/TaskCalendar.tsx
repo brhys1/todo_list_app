@@ -12,6 +12,7 @@ interface Task {
   task_name: string
   due_date: string
   due_time: string | null
+  end_time: string | null
   priority: string
   category: string
   user_id: string
@@ -226,7 +227,16 @@ export default function TaskCalendar({ onOpenSettings }: { onOpenSettings?: () =
 
   const saveEdit = async () => {
     if (!editingTask) return
-    await supabase.from('tasks').update({ due_date: editDate, due_time: editTime || null }).eq('id', editingTask.id)
+    const timeChanged = (editTime || null) !== editingTask.due_time
+    await supabase
+      .from('tasks')
+      .update({
+        due_date: editDate,
+        due_time: editTime || null,
+        // The edit form has no end-time field, so drop a stale end time when the start moves
+        ...(timeChanged ? { end_time: null } : {}),
+      })
+      .eq('id', editingTask.id)
     setEditingTask(null)
   }
 
@@ -292,7 +302,12 @@ export default function TaskCalendar({ onOpenSettings }: { onOpenSettings?: () =
 
         <div className="flex flex-wrap gap-x-3 gap-y-1 mt-1.5 ml-7 text-xs" style={{ color: '#3f3f46' }}>
           {showDate && <span>{formatShortDate(task.due_date)}</span>}
-          {task.due_time && <span>{formatTime(task.due_time)}</span>}
+          {task.due_time && (
+            <span>
+              {formatTime(task.due_time)}
+              {task.end_time && ` – ${formatTime(task.end_time)}`}
+            </span>
+          )}
           {task.category && <span>{task.category}</span>}
         </div>
       </div>
